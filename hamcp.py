@@ -35,6 +35,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -111,11 +112,12 @@ class HAMCP:
         tmp.replace(path)
 
     # ---- HTTP ----------------------------------------------------------------
-    def _post(self, payload: dict, *, use_session: bool = True) -> tuple[list[dict], dict]:
+    def _post(self, payload: dict, *, use_session: bool = True,
+              protocol: str | None = None) -> tuple[list[dict], dict]:
         headers = {
             "Content-Type": "application/json",
             "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": self.state.get("protocol", PROTOCOL_VERSIONS[0]),
+            "MCP-Protocol-Version": protocol or self.state.get("protocol", PROTOCOL_VERSIONS[0]),
         }
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
@@ -154,12 +156,13 @@ class HAMCP:
             raise MCPError(f"non-JSON response: {body[:200]}") from None
         return (data if isinstance(data, list) else [data]), resp_headers
 
-    def _rpc(self, method: str, params: dict | None = None, *, use_session: bool = True) -> Any:
+    def _rpc(self, method: str, params: dict | None = None, *, use_session: bool = True,
+             protocol: str | None = None) -> Any:
         rid = self._next_id
         self._next_id += 1
         msgs, headers = self._post(
             {"jsonrpc": "2.0", "id": rid, "method": method, "params": params or {}},
-            use_session=use_session)
+            use_session=use_session, protocol=protocol)
         if method == "initialize" and headers.get("mcp-session-id"):
             self.state["session_id"] = headers["mcp-session-id"]
         for m in msgs:
@@ -175,19 +178,35 @@ class HAMCP:
 
     # ---- session -------------------------------------------------------------
     def handshake(self) -> dict:
-        """Run initialize + notifications/initialized and persist the result."""
+        """Run initialize + notifications/initialized and persist the result.
+
+        Tries each protocol version in order and falls back to an older one
+        when the server rejects the newest. A failure that is not about the
+        protocol (bad token, network error) is raised at once, not retried
+        against older versions.
+        """
         self.state = {}
-        result = self._rpc("initialize", {
-            "protocolVersion": PROTOCOL_VERSIONS[0],
-            "capabilities": {},
-            "clientInfo": CLIENT_INFO,
-        }, use_session=False)
-        self.state["protocol"] = result.get("protocolVersion", PROTOCOL_VERSIONS[0])
-        self.state["server"] = result.get("serverInfo", {})
-        self.state["at"] = time.time()
-        self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        self._save(self.state_path, self.state)
-        return result
+        last_err: MCPError | None = None
+        for version in PROTOCOL_VERSIONS:
+            try:
+                result = self._rpc("initialize", {
+                    "protocolVersion": version,
+                    "capabilities": {},
+                    "clientInfo": CLIENT_INFO,
+                }, use_session=False, protocol=version)
+            except MCPError as e:
+                msg = str(e).lower()
+                if "protocol" in msg or "version" in msg:
+                    last_err = e
+                    continue
+                raise
+            self.state["protocol"] = result.get("protocolVersion", version)
+            self.state["server"] = result.get("serverInfo", {})
+            self.state["at"] = time.time()
+            self._post({"jsonrpc": "2.0", "method": "notifications/initialized"})
+            self._save(self.state_path, self.state)
+            return result
+        raise last_err  # noqa: B904 — only reached when every version failed
 
     def ensure_session(self) -> None:
         if not self.state.get("protocol"):
@@ -250,6 +269,88 @@ class HAMCP:
                 if stop_on_error:
                     break
         return out
+
+    # ---- automation helpers ------------------------------------------------
+    def _set_automation(self, args: dict, key: str | None = None) -> Any:
+        """Call ha_config_set_automation, translating a best-practice refusal
+        into a clear hint. The key is never guessed from the guide: pass it
+        with --key (read it from `hamcp guide`)."""
+        if key:
+            args["BestPracticeKey"] = key
+        try:
+            return self.call("ha_config_set_automation", args)
+        except MCPError as e:
+            msg = str(e).lower()
+            if not key and "best" in msg and "practice" in msg:
+                raise MCPError(
+                    "strict best-practices mode: pass --key with the "
+                    "BestPracticeKey from `hamcp guide`") from e
+            raise
+
+    def auto_set(self, entity_id: str, transform: str, key: str | None = None) -> Any:
+        """Edit one automation with a python_transform, safely: read first,
+        write with the config hash for optimistic locking, then read back
+        to confirm the change landed. Returns the fresh config."""
+        current = self.call("ha_config_get_automation", {"entity_id": entity_id})
+        self._set_automation({
+            "entity_id": entity_id,
+            "config_hash": current["config_hash"],
+            "python_transform": transform,
+        }, key)
+        return self.call("ha_config_get_automation", {"entity_id": entity_id})
+
+    def auto_once(self, entity_id: str, at: str, alias: str | None = None,
+                  key: str | None = None) -> Any:
+        """Create a one-time copy of an automation that fires once at a full
+        date and time ("YYYY-MM-DD HH:MM:SS"). The copy keeps the source's
+        actions and mode and gets a new alias. Its trigger is a plain time
+        trigger ("HH:MM:SS") gated by a date condition, because HA rejects
+        a full datetime in a time trigger's `at` and a datetime-template
+        trigger (`{{ as_datetime(...) }}`) is accepted but silently never
+        fires (verified 2026-12-10). Source conditions are replaced by the
+        date condition, so the copy fires on that date regardless of any
+        weekday gating on the original. Creation omits entity_id and the
+        config id: ha_config_set_automation only creates when both are
+        absent, otherwise it looks up a non-existent automation and fails.
+        Returns the new automation's fresh config when the server reports
+        its entity_id, else the create result. Delete the copy after it
+        runs (see auto_rm)."""
+        try:
+            when = datetime.strptime(at, "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            try:
+                when = datetime.strptime(at, "%Y-%m-%d %H:%M")
+                at = when.strftime("%Y-%m-%d %H:%M:%S")
+            except ValueError:
+                raise MCPError(
+                    "auto-once needs a date and time like '2026-11-26 07:00:00'") from None
+        current = self.call("ha_config_get_automation", {"entity_id": entity_id})
+        cfg = dict(current["config"])
+        new_cfg = dict(cfg)
+        new_cfg.pop("id", None)
+        new_cfg["alias"] = alias or f"{cfg.get('alias', entity_id)} (one-time {at})"
+        new_cfg["description"] = (
+            f"One-time copy of {entity_id}; fires once at {at}. Delete after it runs.")
+        new_cfg["triggers"] = [{"trigger": "time", "at": when.strftime("%H:%M:%S")}]
+        new_cfg["conditions"] = [{
+            "condition": "template",
+            "value_template": (
+                "{{ now().date() | string == '"
+                + when.strftime("%Y-%m-%d") + "' }}"),
+        }]
+        created = self._set_automation({
+            "config": new_cfg,
+            "enabled": True,
+        }, key)
+        new_entity = created.get("entity_id") if isinstance(created, dict) else None
+        if new_entity:
+            return self.call("ha_config_get_automation", {"entity_id": new_entity})
+        return created
+
+    def auto_rm(self, entity_id: str) -> Any:
+        """Delete an automation (used to clean up one-time copies after they
+        have run). Returns the server's result."""
+        return self.call("ha_config_remove_automation", {"entity_id": entity_id})
 
 
 def _looks_uninitialized(msg: str) -> bool:
@@ -355,6 +456,17 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--refresh", action="store_true")
     a = sub.add_parser("auto-get", help="get an automation's config")
     a.add_argument("entity_id")
+    s = sub.add_parser("auto-set", help="edit one automation with a python_transform")
+    s.add_argument("entity_id")
+    s.add_argument("transform")
+    s.add_argument("--key", help="BestPracticeKey from `hamcp guide` (strict mode)")
+    o = sub.add_parser("auto-once", help="one-time copy of an automation at a date/time")
+    o.add_argument("entity_id")
+    o.add_argument("at", help="'YYYY-MM-DD HH:MM:SS'")
+    o.add_argument("--alias")
+    o.add_argument("--key", help="BestPracticeKey from `hamcp guide` (strict mode)")
+    r = sub.add_parser("auto-rm", help="delete an automation")
+    r.add_argument("entity_id")
     sub.add_parser("reset", help="forget the saved session and caches")
     return p
 
@@ -395,6 +507,12 @@ def main(argv: list[str] | None = None) -> int:
             _emit(client.guide(args.file, refresh=args.refresh), args)
         elif args.cmd == "auto-get":
             _emit(client.call("ha_config_get_automation", {"entity_id": args.entity_id}), args)
+        elif args.cmd == "auto-set":
+            _emit(client.auto_set(args.entity_id, args.transform, args.key), args)
+        elif args.cmd == "auto-once":
+            _emit(client.auto_once(args.entity_id, args.at, args.alias, args.key), args)
+        elif args.cmd == "auto-rm":
+            _emit(client.auto_rm(args.entity_id), args)
         return 0
     except MCPError as e:
         print(f"hamcp: {e}", file=sys.stderr)

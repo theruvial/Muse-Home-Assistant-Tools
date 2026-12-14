@@ -25,11 +25,16 @@ TOOLS = [
 class MockServer:
     """Streamable-HTTP MCP server imitating HA-MCP behind Home Assistant."""
 
-    def __init__(self, *, stateful: bool, sse: bool):
+    def __init__(self, *, stateful: bool, sse: bool,
+                 protocols: tuple[str, ...] | None = None, strict: bool = False):
         self.stateful, self.sse = stateful, sse
+        self.protocols = protocols or ("2025-11-25", "2025-06-18", "2025-03-26")
+        self.strict = strict
         self.sessions: set[str] = set()
         self.log: list[str] = []          # methods received, in order
         self.calls = {"ha_get_skill_guide": 0}
+        self.set_calls: list[dict] = []   # ha_config_set_automation arguments
+        self.removed: list[str] = []      # ha_config_remove_automation entity_ids
         server = self
 
         class H(BaseHTTPRequestHandler):
@@ -46,6 +51,10 @@ class MockServer:
                 server.log.append(method)
                 sid = self.headers.get("Mcp-Session-Id")
                 if method == "initialize":
+                    if body["params"].get("protocolVersion") not in server.protocols:
+                        return self._reply(body["id"], None, error={
+                            "code": -32602, "message": "unsupported protocol version "
+                            f"{body['params'].get('protocolVersion')}"})
                     extra = {}
                     if server.stateful:
                         new = f"s{len(server.sessions) + 1}"
@@ -70,6 +79,26 @@ class MockServer:
                     if name == "ha_config_get_automation":
                         return self._reply(body["id"], {"content": [{"type": "text", "text":
                             json.dumps({"config": {"id": a["entity_id"]}, "config_hash": "h1"})}]})
+                    if name == "ha_config_set_automation":
+                        server.set_calls.append(a)
+                        if server.strict and a.get("BestPracticeKey") != "mock-key":
+                            return self._reply(body["id"], {"isError": True, "content": [
+                                {"type": "text", "text":
+                                 "strict best-practices mode: pass BestPracticeKey"}]})
+                        entity_id = a.get("entity_id")
+                        if entity_id is None:
+                            # HA creates only when entity_id/config id are
+                            # omitted, deriving the entity_id from the alias.
+                            alias = (a.get("config") or {}).get("alias", "automation")
+                            slug = "".join(ch if ch.isalnum() else "_"
+                                           for ch in alias.lower()).strip("_")
+                            entity_id = f"automation.{slug}"
+                        return self._reply(body["id"], {"content": [{"type": "text", "text":
+                            json.dumps({"ok": True, "entity_id": entity_id})}]})
+                    if name == "ha_config_remove_automation":
+                        server.removed.append(a.get("entity_id"))
+                        return self._reply(body["id"], {"content": [{"type": "text", "text":
+                            json.dumps({"ok": True, "removed": a.get("entity_id")})}]})
                     if name == "fails":
                         return self._reply(body["id"], {"isError": True, "content": [
                             {"type": "text", "text": "boom"}]})
@@ -208,3 +237,78 @@ def test_url_never_written_to_disk(server, tmp_path):
     for f in tmp_path.rglob("*"):
         if f.is_file():
             assert "mcp_test" not in f.read_text("utf-8")
+
+
+def test_auto_set_reads_writes_and_reads_back(server, tmp_path):
+    c = client(server, tmp_path)
+    result = c.auto_set("automation.wake_me_up",
+                        "config['triggers'][0]['at'] = '23:45:00'")
+    assert result == {"config": {"id": "automation.wake_me_up"}, "config_hash": "h1"}
+    assert len(server.set_calls) == 1
+    call = server.set_calls[0]
+    assert call["entity_id"] == "automation.wake_me_up"
+    assert call["config_hash"] == "h1"
+    assert call["python_transform"] == "config['triggers'][0]['at'] = '23:45:00'"
+
+
+def test_auto_set_strict_mode_needs_key(tmp_path):
+    s = MockServer(stateful=False, sse=False, strict=True)
+    try:
+        c = client(s, tmp_path)
+        with pytest.raises(hamcp.MCPError, match="--key"):
+            c.auto_set("automation.wake_me_up", "config['triggers'][0]['at'] = '23:45:00'")
+        assert len(s.set_calls) == 1
+        assert "BestPracticeKey" not in s.set_calls[0]
+        c.auto_set("automation.wake_me_up",
+                   "config['triggers'][0]['at'] = '23:45:00'", key="mock-key")
+        assert s.set_calls[1]["BestPracticeKey"] == "mock-key"
+    finally:
+        s.close()
+
+
+def test_auto_once_creates_with_time_trigger_and_date_condition(server, tmp_path):
+    c = client(server, tmp_path)
+    result = c.auto_once("automation.wake_me_up", "2026-11-26 07:00:00")
+    # Read back under the entity_id the server derived from the alias.
+    assert result["config"]["id"].startswith("automation.")
+    assert len(server.set_calls) == 1
+    call = server.set_calls[0]
+    # Creation must omit entity_id and config id, or HA treats it as an
+    # edit of a non-existent automation and fails.
+    assert "entity_id" not in call
+    assert "id" not in call["config"]
+    # Plain time trigger (HA rejects a full datetime in `at`, and a
+    # datetime-template trigger silently never fires) gated by date.
+    assert call["config"]["triggers"] == [{"trigger": "time", "at": "07:00:00"}]
+    assert call["config"]["conditions"] == [{
+        "condition": "template",
+        "value_template": "{{ now().date() | string == '2026-11-26' }}",
+    }]
+    assert call["enabled"] is True
+
+
+def test_auto_once_rejects_bad_datetime(server, tmp_path):
+    c = client(server, tmp_path)
+    with pytest.raises(hamcp.MCPError, match="date and time"):
+        c.auto_once("automation.wake_me_up", "tomorrow morning")
+    assert server.set_calls == []
+
+
+def test_auto_rm(server, tmp_path):
+    c = client(server, tmp_path)
+    result = c.auto_rm("automation.wake_me_up_once_20261126")
+    assert result == {"ok": True, "removed": "automation.wake_me_up_once_20261126"}
+    assert server.removed == ["automation.wake_me_up_once_20261126"]
+
+
+def test_protocol_fallback(tmp_path):
+    s = MockServer(stateful=False, sse=False,
+                   protocols=("2025-06-18", "2025-03-26"))
+    try:
+        c = client(s, tmp_path)
+        info = c.handshake()
+        assert info["protocolVersion"] == "2025-06-18"
+        assert c.state["protocol"] == "2025-06-18"
+        assert s.log.count("initialize") == 2
+    finally:
+        s.close()

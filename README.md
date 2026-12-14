@@ -12,7 +12,7 @@ Each Home Assistant action used to pay the full setup cost: start a script, run 
 |---|---|
 | `initialize` on every run | Handshake **once**. The session is saved to disk and reused by later runs; if the server forgets it, `hamcp` re-handshakes and retries automatically. |
 | One script run per tool call | **`batch`** runs a whole list of calls in one process and one session. |
-| `tools/list` (~87 tools) every time | Cached for 24 h (`tools --refresh` to force). |
+| `tools/list` (78 tools) every time | Cached for 24 h (`tools --refresh` to force). |
 | `ha_get_skill_guide` before every edit | Cached for 7 days per page (`guide --refresh` to force). |
 | Huge responses | `--drop skill_content` and `--max-chars N` trim what's printed. |
 
@@ -41,6 +41,9 @@ python hamcp.py schema ha_config_set_automation   # one tool's description + inp
 python hamcp.py guide                         # SKILL.md (cached)
 python hamcp.py guide references/automation-actions.md
 python hamcp.py auto-get automation.wake_me_up
+python hamcp.py auto-set automation.wake_me_up "config['triggers'][0]['at'] = '23:45:00'"
+python hamcp.py auto-once automation.wake_me_up "2026-11-26 07:00:00"
+python hamcp.py auto-rm automation.wake_me_up_once_20261126
 python hamcp.py call ha_search '{"query": "bedroom"}'
 python hamcp.py call ha_config_set_automation @edit.json   # args from a file
 python hamcp.py batch examples/read-then-edit.json
@@ -80,6 +83,9 @@ ha.call("ha_config_set_automation", {
 
 - **Read first, then write with `config_hash`.** `ha_config_set_automation` uses the hash from `ha_config_get_automation` for optimistic locking, so your edit is rejected if someone changed the automation in between.
 - **Prefer `python_transform` for small changes** (change one time, add one action). It edits the stored config in place, so you don't resend the whole automation.
+- **`auto-set` does the safe edit in one call:** it reads the automation, writes with the hash and the transform, then reads it back to confirm. `hamcp auto-set automation.wake_me_up "config['triggers'][0]['at'] = '23:45:00'"`.
+- **`auto-once` makes a one-time copy:** it copies an automation under a new alias and replaces its triggers/conditions with a plain time trigger (`HH:MM:SS`) gated by a date condition. A full datetime in a time trigger's `at` is rejected by HA, and a datetime-template trigger (`{{ as_datetime(...) }}`) is accepted but silently never fires (verified 2026-12-10), so neither is used. Creation omits `entity_id` and the config `id` — `ha_config_set_automation` only creates when both are absent. `hamcp auto-once automation.wake_me_up "2026-11-26 07:00:00"` prints the new automation's config, including its server-derived entity_id. Delete the copy after it runs with `auto-rm <that entity_id>`.
+- **Strict mode:** if a write is refused citing best practices, pass `--key` with the BestPracticeKey from `hamcp guide` (it rotates, so read it fresh). `auto-set` and `auto-once` both accept `--key`.
 - **Best-practices key:** if the server runs in strict best-practices mode, `ha_config_set_automation` needs `BestPracticeKey`. It's an openly published phrase at the top of `hamcp.py guide`, not a secret. With the guide cached, that's free after the first read.
 - To **turn an automation on or off**, pass `{"entity_id": "automation.x", "enabled": false}`. To **run it now**, pass `{"entity_id": "automation.x", "run_actions": true}`.
 
