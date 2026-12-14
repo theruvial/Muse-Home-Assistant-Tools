@@ -43,7 +43,7 @@ python hamcp.py guide references/automation-actions.md
 python hamcp.py auto-get automation.wake_me_up
 python hamcp.py auto-set automation.wake_me_up "config['triggers'][0]['at'] = '23:45:00'"
 python hamcp.py auto-once automation.wake_me_up "2026-11-26 07:00:00"
-python hamcp.py auto-rm automation.wake_me_up_once_20261126
+python hamcp.py auto-rm automation.<entity_id from auto-once output>
 python hamcp.py call ha_search '{"query": "bedroom"}'
 python hamcp.py call ha_config_set_automation @edit.json   # args from a file
 python hamcp.py batch examples/read-then-edit.json
